@@ -55,6 +55,17 @@ public:
     static SummaryAndPlan generate_extractive_summary_and_plan(const std::string& full_text);
     static std::string extract_student_essentials_native(const std::string& full_text);
 
+    // Ответ на вопрос пользователя строго по распознанному тексту лекции (Qwen2.5 + RAG-lite или нативный C++)
+    std::string answer_question(
+        const std::string& lecture_text,
+        const std::string& question,
+        const PipelineCallbacks* cb = nullptr
+    );
+    static std::string answer_question_native(
+        const std::string& lecture_text,
+        const std::string& question
+    );
+
     // Полный конвейер анализа (Шаги 1 + 2 + 3)
     LlmAnalysisResult process_all(
         const std::vector<std::pair<std::string, std::string>>& model_variants,

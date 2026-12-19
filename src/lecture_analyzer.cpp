@@ -909,6 +909,188 @@ QwenLectureAnalyzer::SummaryAndPlan QwenLectureAnalyzer::generate_summary_and_pl
     return generate_extractive_summary_and_plan(full_text);
 }
 
+std::string QwenLectureAnalyzer::answer_question_native(
+    const std::string& lecture_text,
+    const std::string& question
+) {
+    std::string q_clean = utf8::trim(question);
+    if (q_clean.empty()) {
+        return "Введите вопрос по лекции.";
+    }
+
+    std::string plain = clean_stt_artifacts(strip_section_headers(lecture_text));
+    auto sentences = split_sentences(plain);
+    if (sentences.empty()) {
+        return "Нет распознанного текста лекции. Сначала распознайте аудио или откройте TXT/JSON файл.";
+    }
+
+    auto q_tokens = extract_content_tokens(q_clean);
+    std::set<std::string> q_stems;
+    for (const auto& t : q_tokens) {
+        q_stems.insert(rough_stem(t));
+    }
+    if (q_stems.empty()) {
+        // Если вопрос слишком короткий (только стоп-слова), берем сырые слова
+        for (const auto& w : utf8::split_words(utf8::to_lower(q_clean))) {
+            if (w.size() >= 2) q_stems.insert(w);
+        }
+    }
+
+    // Подсчет документной частоты стеммов по предложениям (IDF)
+    const size_t n_sent = sentences.size();
+    std::vector<std::set<std::string>> sent_stems(n_sent);
+    std::unordered_map<std::string, int> df;
+    for (size_t i = 0; i < n_sent; ++i) {
+        for (const auto& tok : extract_content_tokens(sentences[i])) {
+            sent_stems[i].insert(rough_stem(tok));
+        }
+        for (const auto& st : sent_stems[i]) {
+            df[st]++;
+        }
+    }
+
+    struct Hit {
+        size_t idx;
+        double score;
+        int matched_terms;
+    };
+    std::vector<Hit> hits;
+    for (size_t i = 0; i < n_sent; ++i) {
+        double score = 0.0;
+        int matched = 0;
+        for (const auto& qs : q_stems) {
+            if (sent_stems[i].count(qs)) {
+                double idf = std::log((static_cast<double>(n_sent) + 1.5) / (static_cast<double>(df[qs]) + 0.5)) + 0.5;
+                score += idf;
+                ++matched;
+            }
+        }
+        if (matched > 0) {
+            if (contains_digit(sentences[i])) score *= 1.15;
+            hits.push_back({i, score, matched});
+        }
+    }
+
+    if (hits.empty()) {
+        return "[Офлайн C++ поиск] В распознанном тексте лекции не найдено упоминаний по вашему вопросу.";
+    }
+
+    std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) {
+        if (a.matched_terms != b.matched_terms) return a.matched_terms > b.matched_terms;
+        return a.score > b.score;
+    });
+
+    // Отбираем до 3 лучших фрагментов (с захватом 1 соседнего предложения для контекста)
+    std::set<size_t> picked;
+    for (const auto& h : hits) {
+        if (picked.size() >= 4) break;
+        picked.insert(h.idx);
+        if (h.idx + 1 < n_sent && picked.size() < 4) {
+            picked.insert(h.idx + 1);
+        }
+    }
+
+    std::ostringstream oss;
+    oss << "[Офлайн C++ ответ по тексту лекции]\n";
+    for (size_t idx : picked) {
+        oss << "• " << utf8::capitalize_first(sentences[idx]) << "\n";
+    }
+    return utf8::trim(oss.str());
+}
+
+std::string QwenLectureAnalyzer::answer_question(
+    const std::string& lecture_text,
+    const std::string& question,
+    const PipelineCallbacks* cb
+) {
+    std::string q_clean = utf8::trim(question);
+    if (q_clean.empty()) {
+        return "Введите вопрос по лекции.";
+    }
+
+    std::string plain = clean_stt_artifacts(strip_section_headers(lecture_text));
+    if (plain.empty() || plain.rfind("[Нет валидной транскрипции", 0) == 0) {
+        return "Нет распознанного текста лекции. Сначала распознайте аудио или откройте TXT/JSON файл.";
+    }
+
+    if (cb) {
+        cb->log("\n[Вопрос по лекции] " + q_clean);
+    }
+
+    if (!loaded_ && !force_extractive_) {
+        load(cb);
+    }
+
+    if (loaded_) {
+        // RAG-lite отбор контекста до ~1600 слов, если лекция длинная
+        auto words = utf8::split_words(plain);
+        std::string context_text;
+        if (words.size() <= 1600) {
+            context_text = plain;
+        } else {
+            // Собираем самые релевантные окна вокруг совпадений с вопросом
+            auto sentences = split_sentences(plain);
+            auto q_tokens = extract_content_tokens(q_clean);
+            std::set<std::string> q_stems;
+            for (const auto& t : q_tokens) q_stems.insert(rough_stem(t));
+
+            struct ScoredIdx { size_t idx; int hits; };
+            std::vector<ScoredIdx> scored;
+            for (size_t i = 0; i < sentences.size(); ++i) {
+                int h = 0;
+                for (const auto& tok : extract_content_tokens(sentences[i])) {
+                    if (q_stems.count(rough_stem(tok))) ++h;
+                }
+                if (h > 0) scored.push_back({i, h});
+            }
+            std::sort(scored.begin(), scored.end(), [](const ScoredIdx& a, const ScoredIdx& b) {
+                return a.hits > b.hits;
+            });
+
+            std::set<size_t> ctx_indices;
+            for (const auto& s : scored) {
+                size_t from = (s.idx > 2) ? (s.idx - 2) : 0;
+                size_t to = std::min(sentences.size(), s.idx + 3);
+                for (size_t k = from; k < to; ++k) {
+                    ctx_indices.insert(k);
+                }
+                if (ctx_indices.size() >= 45) break;
+            }
+
+            if (ctx_indices.empty()) {
+                context_text = join_words_slice(words, 0, 1500);
+            } else {
+                std::ostringstream ctx_ss;
+                for (size_t idx : ctx_indices) {
+                    ctx_ss << sentences[idx] << " ";
+                }
+                context_text = ctx_ss.str();
+            }
+        }
+
+        const std::string system_prompt =
+            "Ты — точный учебный ассистент.\n"
+            "Ответь на вопрос пользователя на русском языке СТРОГО на основе приведённого текста лекции.\n"
+            "Не придумывай факты, которых нет в тексте. Если в лекции нет ответа на этот вопрос, честно напиши об этом.\n"
+            "Отвечай кратко, структурированно и по делу.";
+
+        const std::string user_prompt =
+            "Фрагмент распознанной лекции:\n\n" + context_text +
+            "\n\nВопрос пользователя: " + q_clean + "\n\nОтвет:";
+
+        bool ok = false;
+        std::string ans = generate_response(system_prompt, user_prompt, 700, ok);
+        if (ok) {
+            return ans;
+        }
+        if (cb) {
+            cb->log("  -> LLM не вернула ответ, переключение на офлайн C++ поиск...");
+        }
+    }
+
+    return answer_question_native(lecture_text, q_clean);
+}
+
 LlmAnalysisResult QwenLectureAnalyzer::process_all(
     const std::vector<std::pair<std::string, std::string>>& model_variants,
     const PipelineCallbacks* cb

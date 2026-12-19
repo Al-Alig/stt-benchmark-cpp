@@ -66,6 +66,9 @@ enum ControlId {
     ID_TAB_EDIT_1,
     ID_TAB_EDIT_2,
     ID_TAB_EDIT_3,
+    ID_TAB_EDIT_4,
+    ID_QA_INPUT,
+    ID_BTN_ASK,
     ID_DL_MENU_BASE = 200
 };
 
@@ -144,6 +147,7 @@ struct FinishMsg {
     bool has_report = false;
     BenchmarkReport report;
     std::string error_msg;
+    std::string qa_answer;
     int switch_tab = -1;
 };
 
@@ -174,9 +178,13 @@ struct WinApp {
     HWND progress = nullptr;
     HWND status_lbl = nullptr;
     HWND tabs = nullptr;
-    HWND tab_edits[4] = {nullptr, nullptr, nullptr, nullptr}; // 0: Саммари, 1: Текст, 2: Студенту, 3: Лог
+    // 0: Саммари, 1: Текст, 2: Студенту, 3: Вопросы по лекции, 4: Лог
+    HWND tab_edits[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    HWND qa_input = nullptr;
+    HWND btn_ask = nullptr;
 
     std::string cache_dir = "models_cache";
+    std::string current_lecture_text;
     std::vector<RecentEntry> recent_files;
     std::atomic<bool> running{false};
     std::atomic<bool> cancel_requested{false};
@@ -188,6 +196,7 @@ void set_busy(WinApp* app, bool busy) {
     EnableWindow(app->btn_summarize, !busy);
     EnableWindow(app->btn_preprocess, !busy);
     EnableWindow(app->btn_download, !busy);
+    EnableWindow(app->btn_ask, !busy);
     EnableWindow(app->btn_stop, busy);
 }
 
@@ -198,15 +207,18 @@ void join_worker(WinApp* app) {
 }
 
 void switch_tab(WinApp* app, int idx) {
-    if (idx < 0 || idx > 3) return;
+    if (idx < 0 || idx > 4) return;
     TabCtrl_SetCurSel(app->tabs, idx);
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         ShowWindow(app->tab_edits[i], (i == idx) ? SW_SHOW : SW_HIDE);
     }
+    bool show_qa = (idx == 3);
+    ShowWindow(app->qa_input, show_qa ? SW_SHOW : SW_HIDE);
+    ShowWindow(app->btn_ask, show_qa ? SW_SHOW : SW_HIDE);
 }
 
 void clear_outputs(WinApp* app) {
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         SetWindowTextW(app->tab_edits[i], L"");
     }
     SendMessageW(app->progress, PBM_SETPOS, 0, 0);
@@ -401,10 +413,22 @@ void layout_controls(WinApp* app, int w, int h) {
 
     RECT rc = {pad, y, pad + inner_w, y + tab_h};
     TabCtrl_AdjustRect(app->tabs, FALSE, &rc);
-    for (int i = 0; i < 4; ++i) {
-        MoveWindow(app->tab_edits[i], rc.left + 4, rc.top + 4,
-                   std::max(100, static_cast<int>(rc.right - rc.left - 8)),
-                   std::max(80, static_cast<int>(rc.bottom - rc.top - 8)), TRUE);
+    int content_w = std::max(100, static_cast<int>(rc.right - rc.left - 8));
+    int content_h = std::max(80, static_cast<int>(rc.bottom - rc.top - 8));
+    for (int i = 0; i < 5; ++i) {
+        if (i == 3) {
+            // Вкладка Q&A: сверху история диалога, снизу поле вопроса + кнопка «Спросить»
+            int qa_bar_h = 32;
+            int hist_h = std::max(60, content_h - qa_bar_h - 6);
+            MoveWindow(app->tab_edits[3], rc.left + 4, rc.top + 4, content_w, hist_h, TRUE);
+            int ask_w = 110;
+            MoveWindow(app->qa_input, rc.left + 4, rc.top + 4 + hist_h + 6,
+                       std::max(100, content_w - ask_w - 6), qa_bar_h, TRUE);
+            MoveWindow(app->btn_ask, rc.left + 4 + content_w - ask_w, rc.top + 4 + hist_h + 6,
+                       ask_w, qa_bar_h, TRUE);
+        } else {
+            MoveWindow(app->tab_edits[i], rc.left + 4, rc.top + 4, content_w, content_h, TRUE);
+        }
     }
 }
 
@@ -519,8 +543,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 0, 0, 0, 0, hwnd,
             reinterpret_cast<HMENU>(ID_TABS), hi, nullptr);
 
-        const char* tab_names[4] = {"Саммари и план", "Текст и варианты", "Важно студенту", "Лог"};
-        for (int i = 0; i < 4; ++i) {
+        const char* tab_names[5] = {"Саммари и план", "Текст и варианты", "Важно студенту", "Вопросы по лекции", "Лог"};
+        for (int i = 0; i < 5; ++i) {
             std::wstring wn = u8_to_w(tab_names[i]);
             TCITEMW tie{};
             tie.mask = TCIF_TEXT;
@@ -531,13 +555,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 WS_CHILD | (i == 0 ? WS_VISIBLE : 0) | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
                 0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_TAB_EDIT_0 + i)), hi, nullptr);
             SendMessageW(app->tab_edits[i], EM_SETLIMITTEXT, 0, 0);
-            set_ctrl_font(app->tab_edits[i], (i == 3) ? app->mono_font : app->font);
+            set_ctrl_font(app->tab_edits[i], (i == 4) ? app->mono_font : app->font);
         }
+
+        app->qa_input = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+            WS_CHILD | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd,
+            reinterpret_cast<HMENU>(ID_QA_INPUT), hi, nullptr);
+        std::wstring qa_ph = u8_to_w("Задайте вопрос по распознанной лекции...");
+        SendMessageW(app->qa_input, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(qa_ph.c_str()));
+
+        app->btn_ask = CreateWindowW(L"BUTTON", u8_to_w("Спросить").c_str(),
+            WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+            reinterpret_cast<HMENU>(ID_BTN_ASK), hi, nullptr);
 
         for (HWND h : {app->audio_edit, app->btn_browse, app->btn_paste, app->recent_combo, app->btn_refresh,
                        app->lbl_model, app->model_combo, app->lbl_summary, app->summary_combo, app->device_combo,
                        app->btn_cache, app->btn_run, app->btn_summarize, app->btn_preprocess, app->btn_download,
-                       app->btn_stop, app->status_lbl, app->tabs}) {
+                       app->btn_stop, app->status_lbl, app->tabs, app->qa_input, app->btn_ask}) {
             set_ctrl_font(h, app->font);
         }
 
@@ -557,7 +591,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         wchar_t path_buf[4096] = {};
         if (DragQueryFileW(hDrop, 0, path_buf, 4096) > 0) {
             SetWindowTextW(app->audio_edit, path_buf);
-            append_edit_text(app->tab_edits[3], "[Drag & Drop] " + w_to_u8(path_buf));
+            append_edit_text(app->tab_edits[4], "[Drag & Drop] " + w_to_u8(path_buf));
         }
         DragFinish(hDrop);
         return 0;
@@ -581,7 +615,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (idx > 0 && static_cast<size_t>(idx - 1) < app->recent_files.size()) {
                 const auto& p = app->recent_files[static_cast<size_t>(idx - 1)].path;
                 SetWindowTextW(app->audio_edit, u8_to_w(p).c_str());
-                append_edit_text(app->tab_edits[3], "[Недавний файл] " + p);
+                append_edit_text(app->tab_edits[4], "[Недавний файл] " + p);
             }
             return 0;
         }
@@ -599,7 +633,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             );
             if (!p.empty()) {
                 SetWindowTextW(app->audio_edit, u8_to_w(p).c_str());
-                append_edit_text(app->tab_edits[3], "[Импорт] " + p);
+                append_edit_text(app->tab_edits[4], "[Импорт] " + p);
             }
             return 0;
         }
@@ -615,7 +649,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         if (!s.empty() && (s.front() == '"' || s.front() == '\'')) s.erase(s.begin());
                         if (!s.empty() && (s.back() == '"' || s.back() == '\'')) s.pop_back();
                         SetWindowTextW(app->audio_edit, u8_to_w(s).c_str());
-                        append_edit_text(app->tab_edits[3], "[Из буфера] " + s);
+                        append_edit_text(app->tab_edits[4], "[Из буфера] " + s);
                     }
                 }
                 CloseClipboard();
@@ -627,8 +661,43 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             std::string dir = browse_folder_dialog(hwnd, L"Выберите папку моделей (models_cache)");
             if (!dir.empty()) {
                 app->cache_dir = dir;
-                append_edit_text(app->tab_edits[3], "[Папка моделей] " + dir);
+                append_edit_text(app->tab_edits[4], "[Папка моделей] " + dir);
             }
+            return 0;
+        }
+
+        if (id == ID_BTN_ASK && !app->running.load()) {
+            std::string question = utf8::trim(get_window_text_u8(app->qa_input));
+            if (question.empty()) return 0;
+            if (app->current_lecture_text.empty()) {
+                MessageBoxW(hwnd, u8_to_w("Сначала распознайте аудио или откройте TXT/JSON файл.").c_str(),
+                            L"Нет текста лекции", MB_ICONINFORMATION);
+                return 0;
+            }
+            SetWindowTextW(app->qa_input, L"");
+            append_edit_text(app->tab_edits[3], "Вы: " + question + "\n");
+
+            BenchmarkConfig cfg = read_cfg(app);
+            std::string lecture = app->current_lecture_text;
+            join_worker(app);
+            app->cancel_requested.store(false);
+            app->running.store(true);
+            set_busy(app, true);
+            SendMessageW(app->progress, PBM_SETPOS, 35, 0);
+            SetWindowTextW(app->status_lbl, u8_to_w("Поиск ответа по лекции...").c_str());
+
+            app->worker = std::thread([app, cfg, lecture, question]() {
+                auto cb = make_callbacks(app);
+                auto* fin = new FinishMsg{};
+                try {
+                    QwenLectureAnalyzer analyzer(cfg);
+                    fin->qa_answer = analyzer.answer_question(lecture, question, &cb);
+                    analyzer.unload(&cb);
+                } catch (const std::exception& e) {
+                    fin->error_msg = e.what();
+                }
+                PostMessageW(app->hwnd, WM_APP_FINISH, 0, reinterpret_cast<LPARAM>(fin));
+            });
             return 0;
         }
 
@@ -651,7 +720,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 std::string model_id = catalog[static_cast<size_t>(picked - ID_DL_MENU_BASE)].id;
                 std::string cache_dir = app->cache_dir;
                 join_worker(app);
-                switch_tab(app, 3);
+                switch_tab(app, 4);
                 app->cancel_requested.store(false);
                 app->running.store(true);
                 set_busy(app, true);
@@ -671,7 +740,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         if (id == ID_BTN_STOP) {
             app->cancel_requested.store(true);
-            append_edit_text(app->tab_edits[3], "\n[Остановка] Отмена текущей задачи...");
+            append_edit_text(app->tab_edits[4], "\n[Остановка] Отмена текущей задачи...");
             return 0;
         }
 
@@ -683,7 +752,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             join_worker(app);
             clear_outputs(app);
-            switch_tab(app, 3);
+            switch_tab(app, 4);
             app->cancel_requested.store(false);
             app->running.store(true);
             set_busy(app, true);
@@ -713,7 +782,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             join_worker(app);
             clear_outputs(app);
-            switch_tab(app, 3);
+            switch_tab(app, 4);
             app->cancel_requested.store(false);
             app->running.store(true);
             set_busy(app, true);
@@ -784,7 +853,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_APP_LOG: {
         std::unique_ptr<std::string> line(reinterpret_cast<std::string*>(lParam));
         if (app && line) {
-            append_edit_text(app->tab_edits[3], *line);
+            append_edit_text(app->tab_edits[4], *line);
         }
         return 0;
     }
@@ -803,12 +872,24 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         std::unique_ptr<FinishMsg> fm(reinterpret_cast<FinishMsg*>(lParam));
         if (app && fm) {
             if (!fm->error_msg.empty()) {
-                append_edit_text(app->tab_edits[3], "\n❌ ОШИБКА: " + fm->error_msg);
+                append_edit_text(app->tab_edits[4], "\n❌ ОШИБКА: " + fm->error_msg);
                 SetWindowTextW(app->status_lbl, u8_to_w("Ошибка").c_str());
-            } else if (fm->has_report && fm->report.has_llm_analysis) {
-                set_edit_text(app->tab_edits[0], fm->report.llm_analysis.full_analysis);
-                set_edit_text(app->tab_edits[1], fm->report.llm_analysis.perfect_text);
-                set_edit_text(app->tab_edits[2], fm->report.llm_analysis.student_essentials);
+            } else if (!fm->qa_answer.empty()) {
+                append_edit_text(app->tab_edits[3], "Ассистент:\n" + fm->qa_answer + "\n");
+                SendMessageW(app->progress, PBM_SETPOS, 100, 0);
+                SetWindowTextW(app->status_lbl, u8_to_w("Ответ готов").c_str());
+            } else if (fm->has_report) {
+                if (fm->report.has_llm_analysis) {
+                    app->current_lecture_text = fm->report.llm_analysis.perfect_text;
+                    set_edit_text(app->tab_edits[0], fm->report.llm_analysis.full_analysis);
+                    set_edit_text(app->tab_edits[1], fm->report.llm_analysis.perfect_text);
+                    set_edit_text(app->tab_edits[2], fm->report.llm_analysis.student_essentials);
+                } else if (!fm->report.results.empty()) {
+                    std::vector<std::pair<std::string, std::string>> cands;
+                    for (const auto& r : fm->report.results) cands.emplace_back(r.model + " " + r.preprocessing, r.text);
+                    app->current_lecture_text = QwenLectureAnalyzer::select_canonical_transcript(cands);
+                    set_edit_text(app->tab_edits[1], app->current_lecture_text);
+                }
                 if (fm->switch_tab >= 0) {
                     switch_tab(app, fm->switch_tab);
                 }

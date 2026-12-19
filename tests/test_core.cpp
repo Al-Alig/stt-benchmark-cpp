@@ -152,6 +152,12 @@ static void test_fixed_summary_and_reports() {
     CHECK(analysis.full_analysis.find("КРАТКОЕ САММАРИ") != std::string::npos);
     CHECK(analysis.full_analysis.find("ТЕЗИСНЫЙ ПЛАН") != std::string::npos);
 
+    // Проверка Q&A по распознанному тексту лекции
+    std::string qa_ans = analyzer.answer_question(analysis.perfect_text, "Сколько баллов нужно для допуска к сессии?");
+    CHECK(qa_ans.find("25") != std::string::npos);
+    std::string qa_none = analyzer.answer_question(analysis.perfect_text, "Какая погода на Марсе?");
+    CHECK(stt::utf8::icontains(qa_none, "не найдено"));
+
     // Проверка сохранения и загрузки JSON/TXT отчета
     fs::path tmp_dir = fs::temp_directory_path() / "stt_cpp_report_test";
     fs::create_directories(tmp_dir);

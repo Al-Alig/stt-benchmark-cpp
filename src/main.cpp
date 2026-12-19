@@ -29,6 +29,7 @@ void print_help(const char* prog) {
         << "  --preprocess-only              Сгенерировать только 4 варианта предобработки WAV\n"
         << "  --process-report <json>        Постобработка готового JSON-отчета (аналог process_report.py)\n"
         << "  --summarize-txt <txt>          Сделать саммари, план и блок для студента из готового TXT\n"
+        << "  --ask \"<вопрос>\"               Задать вопрос по распознанной лекции (или TXT/JSON)\n"
         << "  --list-models                  Показать каталог моделей для скачивания и их статус\n"
         << "  --download-model <id>          Скачать модель (sber_ctc, sber_rnnt, whisper_turbo, whisper_ru, qwen_1_5b, qwen_3b)\n"
         << "  --tablet-preset                Быстрый режим для планшета (Сбер GigaAM-v3 e2e_ctc + C++ саммари)\n"
@@ -55,6 +56,7 @@ int main(int argc, char** argv) {
     bool preprocess_only = false;
     std::string process_report_json;
     std::string summarize_txt_path;
+    std::string ask_question;
     bool list_models = false;
     std::string download_model_id;
 
@@ -85,6 +87,8 @@ int main(int argc, char** argv) {
             process_report_json = need_val(arg);
         } else if (arg == "--summarize-txt") {
             summarize_txt_path = need_val(arg);
+        } else if (arg == "--ask") {
+            ask_question = need_val(arg);
         } else if (arg == "--list-models") {
             list_models = true;
         } else if (arg == "--download-model") {
@@ -178,14 +182,26 @@ int main(int argc, char** argv) {
             std::ostringstream ss;
             ss << in.rdbuf();
             stt::QwenLectureAnalyzer analyzer(cfg);
-            auto res = analyzer.process_all({{"TXT", ss.str()}}, &cb);
-            analyzer.unload(&cb);
-            std::cout << "\n" << res.student_essentials << "\n\n" << res.full_analysis << "\n";
+            if (!ask_question.empty()) {
+                std::string ans = analyzer.answer_question(ss.str(), ask_question, &cb);
+                analyzer.unload(&cb);
+                std::cout << "\nОтвет на вопрос «" << ask_question << "»:\n" << ans << "\n";
+            } else {
+                auto res = analyzer.process_all({{"TXT", ss.str()}}, &cb);
+                analyzer.unload(&cb);
+                std::cout << "\n" << res.student_essentials << "\n\n" << res.full_analysis << "\n";
+            }
             return 0;
         }
 
         if (!process_report_json.empty()) {
-            stt::process_existing_report(process_report_json, cfg, cb);
+            auto rep = stt::process_existing_report(process_report_json, cfg, cb);
+            if (!ask_question.empty() && rep.has_llm_analysis) {
+                stt::QwenLectureAnalyzer analyzer(cfg);
+                std::string ans = analyzer.answer_question(rep.llm_analysis.perfect_text, ask_question, &cb);
+                analyzer.unload(&cb);
+                std::cout << "\nОтвет на вопрос «" << ask_question << "»:\n" << ans << "\n";
+            }
             return 0;
         }
 
@@ -208,7 +224,19 @@ int main(int argc, char** argv) {
             return 0;
         }
 
-        stt::run_full_benchmark(cfg, cb);
+        auto rep = stt::run_full_benchmark(cfg, cb);
+        if (!ask_question.empty()) {
+            std::string lecture_txt = rep.has_llm_analysis ? rep.llm_analysis.perfect_text : "";
+            if (lecture_txt.empty() && !rep.results.empty()) {
+                std::vector<std::pair<std::string, std::string>> cands;
+                for (const auto& r : rep.results) cands.emplace_back(r.model + " " + r.preprocessing, r.text);
+                lecture_txt = stt::QwenLectureAnalyzer::select_canonical_transcript(cands);
+            }
+            stt::QwenLectureAnalyzer analyzer(cfg);
+            std::string ans = analyzer.answer_question(lecture_txt, ask_question, &cb);
+            analyzer.unload(&cb);
+            std::cout << "\nОтвет на вопрос «" << ask_question << "»:\n" << ans << "\n";
+        }
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "❌ Ошибка: " << e.what() << "\n";

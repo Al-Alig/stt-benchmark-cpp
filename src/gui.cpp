@@ -54,6 +54,8 @@ struct AppState {
     GtkWidget* btn_preprocess = nullptr;
     GtkWidget* btn_download = nullptr;
     GtkWidget* btn_stop = nullptr;
+    GtkWidget* qa_entry = nullptr;
+    GtkWidget* btn_ask = nullptr;
 
     GtkWidget* progress_bar = nullptr;
     GtkWidget* notebook = nullptr;
@@ -61,6 +63,8 @@ struct AppState {
     GtkTextBuffer* summary_buf = nullptr;
     GtkTextBuffer* perfect_text_buf = nullptr;
     GtkTextBuffer* student_buf = nullptr;
+    GtkTextBuffer* qa_buf = nullptr;
+    GtkWidget* qa_view = nullptr;
     GtkTextBuffer* log_buf = nullptr;
     GtkWidget* log_view = nullptr;
 
@@ -68,6 +72,7 @@ struct AppState {
     GtkWidget* tree_view = nullptr;
 
     std::string cache_dir = "models_cache";
+    std::string current_lecture_text;
     std::vector<RecentAudioEntry> recent_files;
     bool updating_recent = false;
 
@@ -97,7 +102,19 @@ void set_controls_busy(AppState* app, bool busy) {
     gtk_widget_set_sensitive(app->btn_summarize_txt, !busy);
     gtk_widget_set_sensitive(app->btn_preprocess, !busy);
     gtk_widget_set_sensitive(app->btn_download, !busy);
+    gtk_widget_set_sensitive(app->btn_ask, !busy);
     gtk_widget_set_sensitive(app->btn_stop, busy);
+}
+
+void append_qa_ui(AppState* app, const std::string& block) {
+    GtkTextIter end_iter;
+    gtk_text_buffer_get_end_iter(app->qa_buf, &end_iter);
+    std::string s = block + "\n\n";
+    gtk_text_buffer_insert(app->qa_buf, &end_iter, s.c_str(), -1);
+    GtkTextMark* mark = gtk_text_buffer_get_insert(app->qa_buf);
+    gtk_text_buffer_get_end_iter(app->qa_buf, &end_iter);
+    gtk_text_buffer_place_cursor(app->qa_buf, &end_iter);
+    gtk_text_view_scroll_mark_onscreen(GTK_TEXT_VIEW(app->qa_view), mark);
 }
 
 bool is_audio_extension(const fs::path& p) {
@@ -259,6 +276,7 @@ struct FinishPayload {
     bool has_report = false;
     BenchmarkReport report;
     std::string error_msg;
+    std::string qa_answer;
     int switch_tab = -1;
 };
 
@@ -269,10 +287,22 @@ gboolean idle_finish_task(gpointer data) {
     if (!p->error_msg.empty()) {
         append_log_ui(app, "\n❌ ОШИБКА: " + p->error_msg);
         gtk_progress_bar_set_text(GTK_PROGRESS_BAR(app->progress_bar), "Ошибка");
-    } else if (p->has_report && p->report.has_llm_analysis) {
-        set_text_buffer(app->summary_buf, p->report.llm_analysis.full_analysis);
-        set_text_buffer(app->perfect_text_buf, p->report.llm_analysis.perfect_text);
-        set_text_buffer(app->student_buf, p->report.llm_analysis.student_essentials);
+    } else if (!p->qa_answer.empty()) {
+        append_qa_ui(app, "Ассистент:\n" + p->qa_answer);
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app->progress_bar), 1.0);
+        gtk_progress_bar_set_text(GTK_PROGRESS_BAR(app->progress_bar), "Ответ готов");
+    } else if (p->has_report) {
+        if (p->report.has_llm_analysis) {
+            app->current_lecture_text = p->report.llm_analysis.perfect_text;
+            set_text_buffer(app->summary_buf, p->report.llm_analysis.full_analysis);
+            set_text_buffer(app->perfect_text_buf, p->report.llm_analysis.perfect_text);
+            set_text_buffer(app->student_buf, p->report.llm_analysis.student_essentials);
+        } else if (!p->report.results.empty()) {
+            std::vector<std::pair<std::string, std::string>> cands;
+            for (const auto& r : p->report.results) cands.emplace_back(r.model + " " + r.preprocessing, r.text);
+            app->current_lecture_text = QwenLectureAnalyzer::select_canonical_transcript(cands);
+            set_text_buffer(app->perfect_text_buf, app->current_lecture_text);
+        }
         if (p->switch_tab >= 0) {
             gtk_notebook_set_current_page(GTK_NOTEBOOK(app->notebook), p->switch_tab);
         }
@@ -488,11 +518,11 @@ void on_preprocess_clicked(GtkButton*, gpointer user_data) {
     app->cancel_requested.store(false);
     app->running.store(true);
     set_controls_busy(app, true);
-    gtk_notebook_set_current_page(GTK_NOTEBOOK(app->notebook), 3); // Лог
+    gtk_notebook_set_current_page(GTK_NOTEBOOK(app->notebook), 4); // Лог
 
     app->worker = std::thread([app, cfg]() {
         auto cb = make_gui_callbacks(app);
-        auto* fin = new FinishPayload{app, false, {}, "", -1};
+        auto* fin = new FinishPayload{app, false, {}, "", "", -1};
         try {
             auto variants = run_audio_preprocessing_only(cfg, cb);
             cb.log("\nГотовые WAV-файлы:");
@@ -521,11 +551,11 @@ void on_run_clicked(GtkButton*, gpointer user_data) {
     app->cancel_requested.store(false);
     app->running.store(true);
     set_controls_busy(app, true);
-    gtk_notebook_set_current_page(GTK_NOTEBOOK(app->notebook), 3); // Лог
+    gtk_notebook_set_current_page(GTK_NOTEBOOK(app->notebook), 4); // Лог
 
     app->worker = std::thread([app, cfg]() {
         auto cb = make_gui_callbacks(app);
-        auto* fin = new FinishPayload{app, false, {}, "", 0}; // После завершения открыть «Саммари и план»
+        auto* fin = new FinishPayload{app, false, {}, "", "", 0}; // После завершения открыть «Саммари и план»
         try {
             fin->report = run_full_benchmark(cfg, cb);
             fin->has_report = true;
@@ -580,7 +610,7 @@ void on_summarize_txt_clicked(GtkButton*, gpointer user_data) {
 
     app->worker = std::thread([app, cfg, file_path]() {
         auto cb = make_gui_callbacks(app);
-        auto* fin = new FinishPayload{app, false, {}, "", 0};
+        auto* fin = new FinishPayload{app, false, {}, "", "", 0};
         try {
             if (utf8::to_lower(fs::path(file_path).extension().string()) == ".json") {
                 fin->report = process_existing_report(file_path, cfg, cb);
@@ -655,14 +685,53 @@ void on_download_model_clicked(GtkButton*, gpointer user_data) {
     app->cancel_requested.store(false);
     app->running.store(true);
     set_controls_busy(app, true);
-    gtk_notebook_set_current_page(GTK_NOTEBOOK(app->notebook), 3); // Лог
+    gtk_notebook_set_current_page(GTK_NOTEBOOK(app->notebook), 4); // Лог
 
     app->worker = std::thread([app, chosen_id, cache_dir]() {
         auto cb = make_gui_callbacks(app);
-        auto* fin = new FinishPayload{app, false, {}, "", -1};
+        auto* fin = new FinishPayload{app, false, {}, "", "", -1};
         std::string err;
         if (!download_model(chosen_id, cache_dir, cb, err)) {
             fin->error_msg = err;
+        }
+        g_idle_add(idle_finish_task, fin);
+    });
+}
+
+void on_ask_question_triggered(GtkWidget*, gpointer user_data) {
+    auto* app = static_cast<AppState*>(user_data);
+    if (app->running.load()) return;
+
+    std::string question = utf8::trim(gtk_entry_get_text(GTK_ENTRY(app->qa_entry)));
+    if (question.empty()) return;
+
+    if (app->current_lecture_text.empty()) {
+        show_error_dialog(app->window, "Сначала распознайте аудио или откройте TXT/JSON файл, чтобы задать вопрос по тексту.");
+        return;
+    }
+
+    gtk_entry_set_text(GTK_ENTRY(app->qa_entry), "");
+    append_qa_ui(app, "Вы: " + question);
+
+    BenchmarkConfig cfg = read_config_from_ui(app);
+    std::string lecture = app->current_lecture_text;
+
+    join_worker_if_needed(app);
+    app->cancel_requested.store(false);
+    app->running.store(true);
+    set_controls_busy(app, true);
+    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app->progress_bar), 0.35);
+    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(app->progress_bar), "Поиск ответа по лекции...");
+
+    app->worker = std::thread([app, cfg, lecture, question]() {
+        auto cb = make_gui_callbacks(app);
+        auto* fin = new FinishPayload{app, false, {}, "", "", -1};
+        try {
+            QwenLectureAnalyzer analyzer(cfg);
+            fin->qa_answer = analyzer.answer_question(lecture, question, &cb);
+            analyzer.unload(&cb);
+        } catch (const std::exception& e) {
+            fin->error_msg = e.what();
         }
         g_idle_add(idle_finish_task, fin);
     });
@@ -921,6 +990,24 @@ int run_gui(int argc, char** argv, const BenchmarkConfig& initial_cfg) {
 
     GtkWidget* student_tab = make_scrolled_textview(&app->student_buf, nullptr, false);
     gtk_notebook_append_page(GTK_NOTEBOOK(app->notebook), student_tab, gtk_label_new("Важно студенту"));
+
+    // Вкладка «Вопросы по лекции» (Q&A)
+    GtkWidget* qa_vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_container_set_border_width(GTK_CONTAINER(qa_vbox), 6);
+    GtkWidget* qa_scroll = make_scrolled_textview(&app->qa_buf, &app->qa_view, false);
+    gtk_box_pack_start(GTK_BOX(qa_vbox), qa_scroll, TRUE, TRUE, 0);
+
+    GtkWidget* qa_input_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    app->qa_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(app->qa_entry), "Задайте вопрос по распознанной лекции (Enter)...");
+    g_signal_connect(app->qa_entry, "activate", G_CALLBACK(on_ask_question_triggered), app.get());
+    app->btn_ask = gtk_button_new_with_label("Спросить");
+    gtk_style_context_add_class(gtk_widget_get_style_context(app->btn_ask), "primary-cta");
+    g_signal_connect(app->btn_ask, "clicked", G_CALLBACK(on_ask_question_triggered), app.get());
+    gtk_box_pack_start(GTK_BOX(qa_input_row), app->qa_entry, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(qa_input_row), app->btn_ask, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(qa_vbox), qa_input_row, FALSE, FALSE, 0);
+    gtk_notebook_append_page(GTK_NOTEBOOK(app->notebook), qa_vbox, gtk_label_new("Вопросы по лекции"));
 
     GtkWidget* log_tab = make_scrolled_textview(&app->log_buf, &app->log_view, true);
     gtk_notebook_append_page(GTK_NOTEBOOK(app->notebook), log_tab, gtk_label_new("Лог"));
