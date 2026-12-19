@@ -29,7 +29,7 @@
 ## Установка на Windows (без MSYS2 и `pacman`)
 
 ### Способ 1 — Самый простой (готовый `.exe` из Releases)
-Перейдите на страницу **[Releases](https://github.com/Al-Alig/stt-benchmark-cpp/releases/latest)** и скачайте `stt_benchmark-windows-x64.exe`. Никаких DLL и установки пакетов не требуется!
+Перейдите на страницу **[Releases](https://github.com/Matvei52-tch/AILecture/releases/latest)** и скачайте `stt_benchmark-windows-x64.exe`. Никаких DLL и установки пакетов не требуется!
 
 ### Способ 2 — В 1 клик через `winget` (встроен в Windows 10/11)
 Просто запустите двойным кликом `build_windows.bat` — скрипт сам установит `CMake`, `FFmpeg` и компилятор через `winget`, автоматически скачает `nlohmann/json` и соберёт `build\stt_benchmark.exe`.
