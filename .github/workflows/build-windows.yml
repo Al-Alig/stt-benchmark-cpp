@@ -1,9 +1,13 @@
-name: Build Windows Executable
+name: Build & Release
 
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-windows:
@@ -15,14 +19,76 @@ jobs:
       - name: Configure CMake (MSVC + Native Win32 GUI)
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release
 
-      - name: Build stt_benchmark.exe and stt_tests.exe
+      - name: Build Windows binaries
         run: cmake --build build --config Release --parallel
 
-      - name: Run unit tests
+      - name: Run Windows unit tests
         run: .\build\Release\stt_tests.exe
 
-      - name: Upload Windows binary artifact
+      - name: Prepare Windows release asset
+        run: copy build\Release\stt_benchmark.exe stt_benchmark-windows-x64.exe
+
+      - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: stt_benchmark-windows-x64
-          path: build/Release/stt_benchmark.exe
+          path: stt_benchmark-windows-x64.exe
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux GTK3 dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++ cmake pkg-config libgtk-3-dev nlohmann-json3-dev
+
+      - name: Configure & Build Linux binaries
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j$(nproc)
+
+      - name: Run Linux unit tests
+        run: ./build/stt_tests
+
+      - name: Prepare Linux release asset
+        run: cp build/stt_benchmark stt_benchmark-linux-x64
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stt_benchmark-linux-x64
+          path: stt_benchmark-linux-x64
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ build-windows, build-linux ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "$TAG" release-assets/* \
+            --repo "${{ github.repository }}" \
+            --title "STT Benchmark C++ $TAG" \
+            --notes "Готовые сборки **STT Benchmark C++ ($TAG)** для Windows и Linux:
+
+          - **Windows x64** (\`stt_benchmark-windows-x64.exe\`) — нативный Win32 GUI, не требует MSYS2/GTK/DLL.
+          - **Linux x64** (\`stt_benchmark-linux-x64\`) — GTK3 GUI.
+
+          ### Что включено:
+          - 4 модели распознавания речи: Сбер **GigaAM-v3 e2e_ctc** (быстрая), **GigaAM-v3 e2e_rnnt**, **OpenAI Whisper Large v3**, **Whisper Large v3 Russian**
+          - 4 варианта предобработки звука на C++ (Raw, Normalized, Denoised STFT, Denoised + Norm)
+          - Исправленное саммари, тезисный план и блок «Важно студенту» (Qwen2.5 GGUF + встроенный быстрый офлайн C++ суммаризатор)
+          - Удобный импорт аудио (Drag & Drop, буфер обмена, недавние файлы)" \
+            --latest
