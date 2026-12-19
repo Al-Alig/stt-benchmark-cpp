@@ -5,11 +5,20 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-find_package(PkgConfig REQUIRED)
 find_package(Threads REQUIRED)
-find_package(nlohmann_json REQUIRED)
 
-option(BUILD_GUI "Build GTK3 graphical user interface" ON)
+# Ищем системный nlohmann_json; если его нет (например на Windows) — скачиваем автоматически
+find_package(nlohmann_json QUIET)
+if(NOT nlohmann_json_FOUND)
+    include(FetchContent)
+    FetchContent_Declare(
+        nlohmann_json
+        URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+    )
+    FetchContent_MakeAvailable(nlohmann_json)
+endif()
+
+option(BUILD_GUI "Build graphical user interface (Win32 on Windows, GTK3 on Linux)" ON)
 
 set(CORE_SOURCES
     src/utf8_utils.cpp
@@ -33,8 +42,13 @@ endif()
 set(APP_SOURCES src/main.cpp)
 
 if(BUILD_GUI)
-    pkg_check_modules(GTK3 REQUIRED gtk+-3.0)
-    list(APPEND APP_SOURCES src/gui.cpp)
+    if(WIN32)
+        list(APPEND APP_SOURCES src/gui_win32.cpp)
+    else()
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(GTK3 REQUIRED gtk+-3.0)
+        list(APPEND APP_SOURCES src/gui.cpp)
+    endif()
 endif()
 
 add_executable(stt_benchmark ${APP_SOURCES})
@@ -47,16 +61,16 @@ endif()
 
 if(BUILD_GUI)
     target_compile_definitions(stt_benchmark PRIVATE ENABLE_GTK_GUI=1)
-    target_include_directories(stt_benchmark PRIVATE ${GTK3_INCLUDE_DIRS})
-    target_link_libraries(stt_benchmark PRIVATE ${GTK3_LIBRARIES})
-    target_compile_options(stt_benchmark PRIVATE ${GTK3_CFLAGS_OTHER})
-    if(WIN32 AND NOT MSVC)
-        # Позволяет запускать GUI на Windows без лишнего черного окна консоли (при желании можно убрать -mwindows)
-        target_link_options(stt_benchmark PRIVATE -mwindows)
+    if(WIN32)
+        target_link_libraries(stt_benchmark PRIVATE comctl32 comdlg32 shell32 ole32 user32 gdi32)
+    else()
+        target_include_directories(stt_benchmark PRIVATE ${GTK3_INCLUDE_DIRS})
+        target_link_libraries(stt_benchmark PRIVATE ${GTK3_LIBRARIES})
+        target_compile_options(stt_benchmark PRIVATE ${GTK3_CFLAGS_OTHER})
     endif()
 endif()
 
-# Юнит-тесты ядра (аудиопроцессор, спектральный шумодав, парсер/структуризатор, отчеты)
+# Юнит-тесты ядра
 add_executable(stt_tests tests/test_core.cpp)
 target_link_libraries(stt_tests PRIVATE stt_core)
 if(MSVC)

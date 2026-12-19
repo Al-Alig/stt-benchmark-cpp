@@ -1,0 +1,28 @@
+name: Build Windows Executable
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (MSVC + Native Win32 GUI)
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build stt_benchmark.exe and stt_tests.exe
+        run: cmake --build build --config Release --parallel
+
+      - name: Run unit tests
+        run: .\build\Release\stt_tests.exe
+
+      - name: Upload Windows binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stt_benchmark-windows-x64
+          path: build/Release/stt_benchmark.exe
