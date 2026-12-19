@@ -1,0 +1,190 @@
+#include "lecture_analyzer.hpp"
+#include "pipeline.hpp"
+#include "types.hpp"
+
+#ifdef ENABLE_GTK_GUI
+#include "gui.hpp"
+#endif
+
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+
+namespace {
+
+void print_help(const char* prog) {
+    std::cout
+        << "Использование: " << prog << " [ОПЦИИ]\n\n"
+        << "По умолчанию запускается графический интерфейс GTK3 (адаптированный под планшет).\n"
+        << "Если передан флаг --cli, -a/--audio, --preprocess-only, --process-report или --summarize-txt,\n"
+        << "программа работает в консольном режиме (CLI).\n\n"
+        << "Опции:\n"
+        << "  --gui                          Принудительно запустить графический интерфейс (GTK3)\n"
+        << "  --cli                          Принудительно запустить в консольном режиме\n"
+        << "  -a, --audio <путь>             Путь к аудиофайлу (WAV/MP3/M4A/OGG/OPUS/AAC/FLAC/MP4)\n"
+        << "  -o, --output <путь>            Путь для сохранения текстового отчета (.txt)\n"
+        << "  --preprocess-only              Сгенерировать только 4 варианта предобработки WAV\n"
+        << "  --process-report <json>        Постобработка готового JSON-отчета (аналог process_report.py)\n"
+        << "  --summarize-txt <txt>          Сделать саммари, план и блок для студента из готового TXT\n"
+        << "  --tablet-preset                Быстрый режим для планшета (Сбер GigaAM-v3 e2e_ctc + C++ саммари)\n"
+        << "  --only-sber-ctc                Запустить только новую модель Сбера GigaAM-v3 e2e_ctc\n"
+        << "  --device <cpu|cuda>            Устройство (по умолчанию cpu)\n"
+        << "  --cache-dir <папка>            Папка кэша моделей (по умолчанию models_cache)\n"
+        << "  --engine <faster|transformers> Движок Whisper (по умолчанию faster)\n"
+        << "  --beam-size <N>                Ширина луча для Whisper (по умолчанию 5)\n"
+        << "  --llm-model <auto|extractive|1.5b|3b|7b>  Режим анализа (по умолчанию auto)\n"
+        << "  --no-llm                       Отключить анализ/саммари\n"
+        << "  --threads <N>                  Количество CPU-потоков (автоподбор под планшет)\n"
+        << "  --whisper-bin <путь>           Путь к бинарнику whisper-cli\n"
+        << "  --llama-bin <путь>             Путь к бинарнику llama-cli\n"
+        << "  --gigaam-bin <путь>            Путь к бинарнику sherpa-onnx-offline / gigaam-cli\n"
+        << "  -h, --help                     Показать эту справку\n";
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    stt::BenchmarkConfig cfg;
+    bool force_gui = false;
+    bool force_cli = false;
+    bool preprocess_only = false;
+    std::string process_report_json;
+    std::string summarize_txt_path;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        auto need_val = [&](const std::string& flag) -> std::string {
+            if (i + 1 >= argc) {
+                std::cerr << "Ошибка: опция " << flag << " требует аргумент.\n";
+                std::exit(1);
+            }
+            return argv[++i];
+        };
+
+        if (arg == "-h" || arg == "--help") {
+            print_help(argv[0]);
+            return 0;
+        } else if (arg == "--gui") {
+            force_gui = true;
+        } else if (arg == "--cli") {
+            force_cli = true;
+        } else if (arg == "-a" || arg == "--audio") {
+            cfg.audio_path = need_val(arg);
+        } else if (arg == "-o" || arg == "--output") {
+            cfg.output_txt_path = need_val(arg);
+        } else if (arg == "--preprocess-only") {
+            preprocess_only = true;
+        } else if (arg == "--process-report") {
+            process_report_json = need_val(arg);
+        } else if (arg == "--summarize-txt") {
+            summarize_txt_path = need_val(arg);
+        } else if (arg == "--tablet-preset") {
+            cfg.tablet_mode = true;
+            cfg.device = "cpu";
+            cfg.enable_sber_rnnt = false;
+            cfg.enable_sber_ctc = true;
+            cfg.enable_whisper_base = false;
+            cfg.enable_whisper_ru = false;
+            cfg.llm_model = "extractive";
+        } else if (arg == "--only-sber-ctc") {
+            cfg.enable_sber_rnnt = false;
+            cfg.enable_sber_ctc = true;
+            cfg.enable_whisper_base = false;
+            cfg.enable_whisper_ru = false;
+        } else if (arg == "--device") {
+            cfg.device = need_val(arg);
+        } else if (arg == "--cache-dir") {
+            cfg.cache_dir = need_val(arg);
+        } else if (arg == "--engine") {
+            cfg.engine = need_val(arg);
+        } else if (arg == "--beam-size") {
+            cfg.beam_size = std::stoi(need_val(arg));
+        } else if (arg == "--llm-model") {
+            cfg.llm_model = need_val(arg);
+        } else if (arg == "--no-llm") {
+            cfg.run_llm = false;
+        } else if (arg == "--threads") {
+            cfg.threads = std::stoi(need_val(arg));
+        } else if (arg == "--whisper-bin") {
+            cfg.whisper_cli_bin = need_val(arg);
+        } else if (arg == "--llama-bin") {
+            cfg.llama_cli_bin = need_val(arg);
+        } else if (arg == "--gigaam-bin") {
+            cfg.gigaam_cli_bin = need_val(arg);
+        } else {
+            std::cerr << "Неизвестный аргумент: " << arg << "\n";
+            print_help(argv[0]);
+            return 1;
+        }
+    }
+
+    bool should_run_cli = force_cli || preprocess_only || !process_report_json.empty() ||
+                          !summarize_txt_path.empty() || !cfg.audio_path.empty();
+    if (force_gui) {
+        should_run_cli = false;
+    }
+
+#ifdef ENABLE_GTK_GUI
+    if (!should_run_cli) {
+        int rc = stt::run_gui(argc, argv, cfg);
+        if (rc != 0) {
+            std::cerr << "Не удалось запустить GTK3 GUI (проверьте переменную DISPLAY). "
+                      << "Используйте --help для запуска в CLI режиме.\n";
+        }
+        return rc;
+    }
+#endif
+
+    stt::PipelineCallbacks cb;
+    cb.on_log = [](const std::string& line) {
+        std::cout << line << std::endl;
+    };
+
+    try {
+        if (!summarize_txt_path.empty()) {
+            std::ifstream in(summarize_txt_path);
+            if (!in) {
+                throw std::runtime_error("Не удалось открыть TXT-файл: " + summarize_txt_path);
+            }
+            std::ostringstream ss;
+            ss << in.rdbuf();
+            stt::QwenLectureAnalyzer analyzer(cfg);
+            auto res = analyzer.process_all({{"TXT", ss.str()}}, &cb);
+            analyzer.unload(&cb);
+            std::cout << "\n" << res.student_essentials << "\n\n" << res.full_analysis << "\n";
+            return 0;
+        }
+
+        if (!process_report_json.empty()) {
+            stt::process_existing_report(process_report_json, cfg, cb);
+            return 0;
+        }
+
+        if (cfg.audio_path.empty()) {
+            std::cout << "👉 Введите путь к аудиофайлу: ";
+            std::getline(std::cin, cfg.audio_path);
+            if (!cfg.audio_path.empty() && (cfg.audio_path.front() == '"' || cfg.audio_path.front() == '\'')) {
+                cfg.audio_path.erase(cfg.audio_path.begin());
+            }
+            if (!cfg.audio_path.empty() && (cfg.audio_path.back() == '"' || cfg.audio_path.back() == '\'')) {
+                cfg.audio_path.pop_back();
+            }
+        }
+
+        if (preprocess_only) {
+            auto variants = stt::run_audio_preprocessing_only(cfg, cb);
+            for (const auto& v : variants) {
+                std::cout << "  " << v.label << " -> " << v.file_path << "\n";
+            }
+            return 0;
+        }
+
+        stt::run_full_benchmark(cfg, cb);
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "❌ Ошибка: " << e.what() << "\n";
+        return 1;
+    }
+}

@@ -1,0 +1,10 @@
+build/
+models_cache/
+temp_audio_variants/
+results_*.txt
+results_*.json
+*.exe
+*.o
+*.a
+.vscode/
+.idea/
