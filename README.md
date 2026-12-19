@@ -93,10 +93,16 @@ cmake --build build -j$(nproc)
 ./build/stt_benchmark --process-report results.json
 ```
 
-## Папка моделей (`models_cache/`)
+## Скачивание моделей прямо через приложение
 
-Поместите нужные веса в `models_cache/` (и добавьте CLI-движки в `PATH`):
-- **GigaAM-v3 CTC:** `models_cache/gigaam-v3-e2e-ctc/model.int8.onnx` + `tokens.txt` (`sherpa-onnx-offline`)
-- **GigaAM-v3 RNNT:** `models_cache/gigaam-v3/encoder.onnx`, `decoder.onnx`, `joiner.onnx`, `tokens.txt` (`sherpa-onnx-offline`)
-- **Whisper:** `models_cache/ggml-large-v3-turbo-q5_0.bin` / `ggml-large-v3.bin` / `ggml-whisper-large-v3-russian.bin` (`whisper-cli`)
-- **Qwen2.5 (опционально):** `models_cache/qwen2.5-3b-instruct-q4_k_m.gguf` (`llama-cli`)
+Нажмите в интерфейсе кнопку **«⬇ Скачать модель»** и выберите нужную модель — она автоматически скачается с Hugging Face в папку `models_cache/` (поддерживается докачка при обрыве связи).
+
+Или через консоль (CLI):
+```bash
+# Показать список всех моделей и статус загрузки
+./build/stt_benchmark --list-models
+
+# Скачать нужную модель (sber_ctc, sber_rnnt, whisper_turbo, whisper_ru, qwen_1_5b, qwen_3b)
+./build/stt_benchmark --download-model sber_ctc
+./build/stt_benchmark --download-model whisper_turbo
+```

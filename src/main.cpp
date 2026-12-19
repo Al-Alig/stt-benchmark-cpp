@@ -1,4 +1,5 @@
 #include "lecture_analyzer.hpp"
+#include "model_downloader.hpp"
 #include "pipeline.hpp"
 #include "types.hpp"
 
@@ -28,6 +29,8 @@ void print_help(const char* prog) {
         << "  --preprocess-only              Сгенерировать только 4 варианта предобработки WAV\n"
         << "  --process-report <json>        Постобработка готового JSON-отчета (аналог process_report.py)\n"
         << "  --summarize-txt <txt>          Сделать саммари, план и блок для студента из готового TXT\n"
+        << "  --list-models                  Показать каталог моделей для скачивания и их статус\n"
+        << "  --download-model <id>          Скачать модель (sber_ctc, sber_rnnt, whisper_turbo, whisper_ru, qwen_1_5b, qwen_3b)\n"
         << "  --tablet-preset                Быстрый режим для планшета (Сбер GigaAM-v3 e2e_ctc + C++ саммари)\n"
         << "  --only-sber-ctc                Запустить только новую модель Сбера GigaAM-v3 e2e_ctc\n"
         << "  --device <cpu|cuda>            Устройство (по умолчанию cpu)\n"
@@ -52,6 +55,8 @@ int main(int argc, char** argv) {
     bool preprocess_only = false;
     std::string process_report_json;
     std::string summarize_txt_path;
+    bool list_models = false;
+    std::string download_model_id;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -80,6 +85,10 @@ int main(int argc, char** argv) {
             process_report_json = need_val(arg);
         } else if (arg == "--summarize-txt") {
             summarize_txt_path = need_val(arg);
+        } else if (arg == "--list-models") {
+            list_models = true;
+        } else if (arg == "--download-model") {
+            download_model_id = need_val(arg);
         } else if (arg == "--tablet-preset") {
             cfg.tablet_mode = true;
             cfg.device = "cpu";
@@ -121,7 +130,8 @@ int main(int argc, char** argv) {
     }
 
     bool should_run_cli = force_cli || preprocess_only || !process_report_json.empty() ||
-                          !summarize_txt_path.empty() || !cfg.audio_path.empty();
+                          !summarize_txt_path.empty() || list_models || !download_model_id.empty() ||
+                          !cfg.audio_path.empty();
     if (force_gui) {
         should_run_cli = false;
     }
@@ -143,6 +153,23 @@ int main(int argc, char** argv) {
     };
 
     try {
+        if (list_models) {
+            std::cout << "Доступные модели (папка кэша: " << cfg.cache_dir << "):\n";
+            for (const auto& m : stt::get_model_catalog()) {
+                bool ok = stt::is_model_downloaded(m.id, cfg.cache_dir);
+                std::cout << "  " << (ok ? "[✓] " : "[ ] ") << m.id << " — " << m.display_name << "\n";
+            }
+            return 0;
+        }
+
+        if (!download_model_id.empty()) {
+            std::string err;
+            if (!stt::download_model(download_model_id, cfg.cache_dir, cb, err)) {
+                throw std::runtime_error(err);
+            }
+            return 0;
+        }
+
         if (!summarize_txt_path.empty()) {
             std::ifstream in(summarize_txt_path);
             if (!in) {

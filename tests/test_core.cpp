@@ -1,5 +1,6 @@
 #include "audio_processor.hpp"
 #include "lecture_analyzer.hpp"
+#include "model_downloader.hpp"
 #include "pipeline.hpp"
 #include "report.hpp"
 #include "transcriber.hpp"
@@ -49,6 +50,16 @@ static void test_models_registry_and_tablet_preset() {
     auto fast_only = stt::create_all_transcribers(cfg);
     CHECK(fast_only.size() == 1);
     CHECK(stt::utf8::icontains(fast_only[0]->name(), "e2e_ctc"));
+
+    // Проверка каталога загрузчика моделей
+    const auto& catalog = stt::get_model_catalog();
+    CHECK(catalog.size() == 6);
+    CHECK(stt::find_model_in_catalog("sber_ctc") != nullptr);
+    CHECK(stt::find_model_in_catalog("sber_rnnt") != nullptr);
+    CHECK(stt::find_model_in_catalog("whisper_turbo") != nullptr);
+    CHECK(stt::find_model_in_catalog("whisper_ru") != nullptr);
+    CHECK(stt::find_model_in_catalog("qwen_1_5b") != nullptr);
+    CHECK(stt::find_model_in_catalog("qwen_3b") != nullptr);
     std::cout << "[PASS] test_models_registry_and_tablet_preset\n";
 }
 

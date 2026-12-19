@@ -24,6 +24,7 @@ set(CORE_SOURCES
     src/utf8_utils.cpp
     src/audio_processor.cpp
     src/transcriber.cpp
+    src/model_downloader.cpp
     src/lecture_analyzer.cpp
     src/report.cpp
     src/pipeline.cpp

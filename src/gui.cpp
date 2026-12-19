@@ -1,6 +1,7 @@
 #include "gui.hpp"
 
 #include "lecture_analyzer.hpp"
+#include "model_downloader.hpp"
 #include "pipeline.hpp"
 #include "utf8_utils.hpp"
 
@@ -51,6 +52,7 @@ struct AppState {
     GtkWidget* btn_run = nullptr;
     GtkWidget* btn_summarize_txt = nullptr;
     GtkWidget* btn_preprocess = nullptr;
+    GtkWidget* btn_download = nullptr;
     GtkWidget* btn_stop = nullptr;
 
     GtkWidget* progress_bar = nullptr;
@@ -94,6 +96,7 @@ void set_controls_busy(AppState* app, bool busy) {
     gtk_widget_set_sensitive(app->btn_run, !busy);
     gtk_widget_set_sensitive(app->btn_summarize_txt, !busy);
     gtk_widget_set_sensitive(app->btn_preprocess, !busy);
+    gtk_widget_set_sensitive(app->btn_download, !busy);
     gtk_widget_set_sensitive(app->btn_stop, busy);
 }
 
@@ -604,6 +607,67 @@ void on_summarize_txt_clicked(GtkButton*, gpointer user_data) {
     });
 }
 
+void on_download_model_clicked(GtkButton*, gpointer user_data) {
+    auto* app = static_cast<AppState*>(user_data);
+    if (app->running.load()) return;
+
+    GtkWidget* dialog = gtk_dialog_new_with_buttons(
+        "Скачать модель в models_cache",
+        GTK_WINDOW(app->window),
+        static_cast<GtkDialogFlags>(GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT),
+        "_Отмена", GTK_RESPONSE_CANCEL,
+        "_Скачать", GTK_RESPONSE_ACCEPT,
+        nullptr
+    );
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 520, 140);
+
+    GtkWidget* content = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+    gtk_container_set_border_width(GTK_CONTAINER(content), 12);
+
+    GtkWidget* lbl = gtk_label_new("Выберите модель для скачивания с Hugging Face:");
+    gtk_widget_set_halign(lbl, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(content), lbl, FALSE, FALSE, 4);
+
+    GtkWidget* combo = gtk_combo_box_text_new();
+    const auto& catalog = get_model_catalog();
+    for (const auto& m : catalog) {
+        std::string status = is_model_downloaded(m.id, app->cache_dir) ? "[✓ Скачана] " : "";
+        std::string item = status + m.display_name;
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo), item.c_str());
+    }
+    gtk_combo_box_set_active(GTK_COMBO_BOX(combo), 0);
+    gtk_box_pack_start(GTK_BOX(content), combo, FALSE, FALSE, 6);
+    gtk_widget_show_all(dialog);
+
+    std::string chosen_id;
+    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
+        gint idx = gtk_combo_box_get_active(GTK_COMBO_BOX(combo));
+        if (idx >= 0 && static_cast<size_t>(idx) < catalog.size()) {
+            chosen_id = catalog[static_cast<size_t>(idx)].id;
+        }
+    }
+    gtk_widget_destroy(dialog);
+
+    if (chosen_id.empty()) return;
+
+    std::string cache_dir = app->cache_dir;
+    join_worker_if_needed(app);
+    app->cancel_requested.store(false);
+    app->running.store(true);
+    set_controls_busy(app, true);
+    gtk_notebook_set_current_page(GTK_NOTEBOOK(app->notebook), 3); // Лог
+
+    app->worker = std::thread([app, chosen_id, cache_dir]() {
+        auto cb = make_gui_callbacks(app);
+        auto* fin = new FinishPayload{app, false, {}, "", -1};
+        std::string err;
+        if (!download_model(chosen_id, cache_dir, cb, err)) {
+            fin->error_msg = err;
+        }
+        g_idle_add(idle_finish_task, fin);
+    });
+}
+
 void on_stop_clicked(GtkButton*, gpointer user_data) {
     auto* app = static_cast<AppState*>(user_data);
     app->cancel_requested.store(true);
@@ -791,6 +855,7 @@ int run_gui(int argc, char** argv, const BenchmarkConfig& initial_cfg) {
     gtk_style_context_add_class(gtk_widget_get_style_context(app->btn_run), "primary-cta");
     app->btn_summarize_txt = gtk_button_new_with_label("Саммари TXT / JSON");
     app->btn_preprocess = gtk_button_new_with_label("Только 4 WAV");
+    app->btn_download = gtk_button_new_with_label("⬇ Скачать модель");
     app->btn_stop = gtk_button_new_with_label("■ Стоп");
     gtk_style_context_add_class(gtk_widget_get_style_context(app->btn_stop), "danger-cta");
     gtk_widget_set_sensitive(app->btn_stop, FALSE);
@@ -798,11 +863,13 @@ int run_gui(int argc, char** argv, const BenchmarkConfig& initial_cfg) {
     g_signal_connect(app->btn_run, "clicked", G_CALLBACK(on_run_clicked), app.get());
     g_signal_connect(app->btn_summarize_txt, "clicked", G_CALLBACK(on_summarize_txt_clicked), app.get());
     g_signal_connect(app->btn_preprocess, "clicked", G_CALLBACK(on_preprocess_clicked), app.get());
+    g_signal_connect(app->btn_download, "clicked", G_CALLBACK(on_download_model_clicked), app.get());
     g_signal_connect(app->btn_stop, "clicked", G_CALLBACK(on_stop_clicked), app.get());
 
     gtk_box_pack_start(GTK_BOX(act_row), app->btn_run, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(act_row), app->btn_summarize_txt, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(act_row), app->btn_preprocess, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(act_row), app->btn_download, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(act_row), app->btn_stop, FALSE, FALSE, 0);
 
     // 4. Прогресс-бар

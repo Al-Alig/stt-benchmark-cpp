@@ -3,6 +3,7 @@
 #include "gui.hpp"
 
 #include "lecture_analyzer.hpp"
+#include "model_downloader.hpp"
 #include "pipeline.hpp"
 #include "utf8_utils.hpp"
 
@@ -57,13 +58,15 @@ enum ControlId {
     ID_BTN_RUN,
     ID_BTN_SUMMARIZE,
     ID_BTN_PREPROCESS,
+    ID_BTN_DOWNLOAD,
     ID_BTN_STOP,
     ID_PROGRESS,
     ID_TABS,
     ID_TAB_EDIT_0,
     ID_TAB_EDIT_1,
     ID_TAB_EDIT_2,
-    ID_TAB_EDIT_3
+    ID_TAB_EDIT_3,
+    ID_DL_MENU_BASE = 200
 };
 
 std::wstring u8_to_w(const std::string& s) {
@@ -165,6 +168,7 @@ struct WinApp {
     HWND btn_run = nullptr;
     HWND btn_summarize = nullptr;
     HWND btn_preprocess = nullptr;
+    HWND btn_download = nullptr;
     HWND btn_stop = nullptr;
 
     HWND progress = nullptr;
@@ -183,6 +187,7 @@ void set_busy(WinApp* app, bool busy) {
     EnableWindow(app->btn_run, !busy);
     EnableWindow(app->btn_summarize, !busy);
     EnableWindow(app->btn_preprocess, !busy);
+    EnableWindow(app->btn_download, !busy);
     EnableWindow(app->btn_stop, busy);
 }
 
@@ -372,13 +377,15 @@ void layout_controls(WinApp* app, int w, int h) {
     y += row_h + gap + 2;
 
     // Строка 4: Кнопки действий
-    int stop_w = 90;
-    int aux_w = 155;
-    int wav_w = 120;
-    int run_w = std::max(150, inner_w - aux_w - wav_w - stop_w - 3 * gap);
+    int stop_w = 84;
+    int dl_w = 140;
+    int aux_w = 145;
+    int wav_w = 112;
+    int run_w = std::max(130, inner_w - aux_w - wav_w - dl_w - stop_w - 4 * gap);
     MoveWindow(app->btn_run, pad, y, run_w, 36, TRUE);
     MoveWindow(app->btn_summarize, pad + run_w + gap, y, aux_w, 36, TRUE);
     MoveWindow(app->btn_preprocess, pad + run_w + aux_w + 2 * gap, y, wav_w, 36, TRUE);
+    MoveWindow(app->btn_download, pad + run_w + aux_w + wav_w + 3 * gap, y, dl_w, 36, TRUE);
     MoveWindow(app->btn_stop, pad + inner_w - stop_w, y, stop_w, 36, TRUE);
     y += 36 + gap;
 
@@ -492,6 +499,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         app->btn_preprocess = CreateWindowW(L"BUTTON", u8_to_w("Только 4 WAV").c_str(),
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
             reinterpret_cast<HMENU>(ID_BTN_PREPROCESS), hi, nullptr);
+        app->btn_download = CreateWindowW(L"BUTTON", u8_to_w("⬇ Скачать модель").c_str(),
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+            reinterpret_cast<HMENU>(ID_BTN_DOWNLOAD), hi, nullptr);
         app->btn_stop = CreateWindowW(L"BUTTON", u8_to_w("■ Стоп").c_str(),
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
             reinterpret_cast<HMENU>(ID_BTN_STOP), hi, nullptr);
@@ -526,8 +536,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         for (HWND h : {app->audio_edit, app->btn_browse, app->btn_paste, app->recent_combo, app->btn_refresh,
                        app->lbl_model, app->model_combo, app->lbl_summary, app->summary_combo, app->device_combo,
-                       app->btn_cache, app->btn_run, app->btn_summarize, app->btn_preprocess, app->btn_stop,
-                       app->status_lbl, app->tabs}) {
+                       app->btn_cache, app->btn_run, app->btn_summarize, app->btn_preprocess, app->btn_download,
+                       app->btn_stop, app->status_lbl, app->tabs}) {
             set_ctrl_font(h, app->font);
         }
 
@@ -618,6 +628,43 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!dir.empty()) {
                 app->cache_dir = dir;
                 append_edit_text(app->tab_edits[3], "[Папка моделей] " + dir);
+            }
+            return 0;
+        }
+
+        if (id == ID_BTN_DOWNLOAD && !app->running.load()) {
+            HMENU menu = CreatePopupMenu();
+            const auto& catalog = get_model_catalog();
+            for (size_t i = 0; i < catalog.size(); ++i) {
+                std::string prefix = is_model_downloaded(catalog[i].id, app->cache_dir) ? "[OK] " : "";
+                std::wstring item = u8_to_w(prefix + catalog[i].display_name);
+                AppendMenuW(menu, MF_STRING, static_cast<UINT_PTR>(ID_DL_MENU_BASE + i), item.c_str());
+            }
+            RECT rc{};
+            GetWindowRect(app->btn_download, &rc);
+            int picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+                                        rc.left, rc.bottom, 0, hwnd, nullptr);
+            DestroyMenu(menu);
+
+            if (picked >= ID_DL_MENU_BASE &&
+                static_cast<size_t>(picked - ID_DL_MENU_BASE) < catalog.size()) {
+                std::string model_id = catalog[static_cast<size_t>(picked - ID_DL_MENU_BASE)].id;
+                std::string cache_dir = app->cache_dir;
+                join_worker(app);
+                switch_tab(app, 3);
+                app->cancel_requested.store(false);
+                app->running.store(true);
+                set_busy(app, true);
+
+                app->worker = std::thread([app, model_id, cache_dir]() {
+                    auto cb = make_callbacks(app);
+                    auto* fin = new FinishMsg{};
+                    std::string err;
+                    if (!download_model(model_id, cache_dir, cb, err)) {
+                        fin->error_msg = err;
+                    }
+                    PostMessageW(app->hwnd, WM_APP_FINISH, 0, reinterpret_cast<LPARAM>(fin));
+                });
             }
             return 0;
         }
